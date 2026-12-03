@@ -91,6 +91,29 @@ function common(c: Inspect) {
   };
 }
 
+// The CPUs of one container, for the replica and lb entries. Null when the container is not running.
+function cpusetOf(c: Inspect | null) {
+  // Without a container there is nothing to record.
+  if (!c) return null;
+  return {
+    // The CPUs the container can run on, or null when Docker has no cpuset for it.
+    cpuset: c.HostConfig.CpusetCpus || null,
+    // The number of CPUs in the cpuset.
+    cores: c.HostConfig.CpusetCpus ? countCpus(c.HostConfig.CpusetCpus) : null,
+  };
+}
+
+// Reads a positive whole number from an environment variable, or null when it is unset or not a number.
+export function envNumber(name: string): number | null {
+  // Read the raw text. An unset variable gives undefined.
+  const raw = process.env[name];
+  // Empty or missing values mean that the run did not set it.
+  if (!raw) return null;
+  // Number("abc") is NaN, which also maps to null.
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 // Builds the configuration object.
 export function sutConfig() {
   // Read both containers.
@@ -100,6 +123,19 @@ export function sutConfig() {
   const appEnv = app ? envMap(app.Config.Env) : {};
   // NODE_OPTIONS has the heap limit as --max-old-space-size=<MB>.
   const heap = /--max-old-space-size=(\d+)/.exec(appEnv.NODE_OPTIONS ?? '');
+  // Node scaling mode: REPLICAS app containers (app1..appN) behind the lb container.
+  // Without REPLICAS the run used the single app, so no replica or lb entries are read.
+  const replicaCount = envNumber('REPLICAS') ?? 0;
+  // The replica and lb cpusets, keyed by the compose service name. An absent container gives null, not an error.
+  let replicaContainers: Record<string, ReturnType<typeof cpusetOf>> | null = null;
+  if (replicaCount > 0) {
+    // Start with an empty map, then add one entry per replica and one for lb.
+    replicaContainers = {};
+    // Read app1 to appN. Each id is looked up by compose service name, like the app service above.
+    for (let i = 1; i <= replicaCount; i++) replicaContainers[`app${i}`] = cpusetOf(inspect(`app${i}`));
+    // The load balancer is recorded next to the replicas, so the report shows the full set of CPUs.
+    replicaContainers.lb = cpusetOf(inspect('lb'));
+  }
   return {
     // When the values were read.
     captured_utc: new Date().toISOString(),
@@ -107,6 +143,8 @@ export function sutConfig() {
     app: app ? { ...common(app), heap_mb: heap ? Number(heap[1]) : null, db_pool_max: appEnv.DB_POOL_MAX ? Number(appEnv.DB_POOL_MAX) : null } : null,
     // Db container values, plus the Postgres settings that depend on DB_MEM.
     db: db ? { ...common(db), shared_buffers: pgSetting('shared_buffers'), effective_cache_size: pgSetting('effective_cache_size'), max_connections: Number(pgSetting('max_connections')) || null } : null,
+    // The cpuset of each replica (app1..appN) and of lb. Null when the run had no REPLICAS.
+    replica_containers: replicaContainers,
   };
 }
 

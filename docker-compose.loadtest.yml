@@ -161,8 +161,8 @@ services:
     command:
       # Do not limit discovery to Docker containers.
       - --docker_only=false
-      # Track only the two cgroups that we care about.
-      - --raw_cgroup_prefix_whitelist=/loadtest-app,/loadtest-db
+      # Track only the cgroups that we care about: app and app1 to app4 (one prefix), db, and the nginx balancer lb of the node scaling mode.
+      - --raw_cgroup_prefix_whitelist=/loadtest-app,/loadtest-db,/loadtest-lb
       # Sample every 5 seconds, to match the Prometheus scrape interval.
       - --housekeeping_interval=5s
       # Turn off metric groups that the dashboards do not use, to cut CPU use and series count.

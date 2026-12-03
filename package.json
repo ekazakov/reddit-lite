@@ -28,6 +28,7 @@
     "loadtest:matrix": "sh scripts/loadtest/matrix.sh",
     "loadtest:migrate-results": "sh scripts/loadtest/migrate-results.sh",
     "loadtest:prom": "node scripts/loadtest/prom-summary.ts",
+    "loadtest:calibrate": "node loadtest/cpu/calibrate.ts",
     "security:audit": "pnpm audit --prod",
     "security:scan": "sh scripts/security/scan.sh"
   },

@@ -99,6 +99,9 @@ const T = `testid="${testid}"`;
 const DB = 'datname="reddit_lite"';
 // The cAdvisor filter for the two cgroups that the overlay creates.
 const C = 'id=~"/loadtest-(app|db)"';
+// The cAdvisor filter for the node scaling cgroups: the app replicas (app1 to app4) and the nginx balancer (lb).
+// Single-app runs have none of these cgroups, so their series stay empty and the file omits them.
+const R = 'id=~"/loadtest-(app[1-4]|lb)"';
 // Renames the cgroup id label to a short "service" label (app or db), as the Grafana dashboard does.
 const svc = (e: string) => `label_replace(${e}, "service", "$1", "id", "/loadtest-(app|db)")`;
 // Keeps only the "service" label, so the keys in the file are "app" and "db".
@@ -130,6 +133,9 @@ const SERIES: { name: string; unit: string; expr: string }[] = [
   { name: 'k6_failed_rate', unit: 'ratio', expr: `avg(k6_http_req_failed_rate{${T}})` },
   // CPU use in cores. 1.0 is one full CPU. Compare app + db with cpu_limit.cores.
   { name: 'cpu_cores', unit: 'cores', expr: bySvc(`rate(container_cpu_usage_seconds_total{${C}}[30s])`) },
+  // CPU use in cores for each app replica (app1 to app4) and for lb, keyed by replica name. Each replica is pinned to
+  // one CPU, so its max near 1.0 means it ran out of CPU. The label_replace keeps the replica name as the "service" label.
+  { name: 'cpu_cores_replica', unit: 'cores', expr: `sum by (service) (label_replace(rate(container_cpu_usage_seconds_total{${R}}[30s]), "service", "$1", "id", "/loadtest-(app[1-4]|lb)"))` },
   // Share of time that tasks wait for CPU. Above 0 with CPU at the limit means CPU starvation.
   { name: 'cpu_pressure', unit: 'ratio', expr: bySvc(`rate(container_pressure_cpu_waiting_seconds_total{${C}}[30s])`) },
   // Share of time that tasks wait for disk.

@@ -1,0 +1,115 @@
+# Node scaling overlay. Use it as the THIRD file, after docker-compose.yml and docker-compose.loadtest.yml. The scripts add it when the env variable REPLICAS is set:
+#   docker compose -p reddit-lite-loadtest -f docker-compose.yml -f docker-compose.loadtest.yml -f docker-compose.nodescale.yml up -d db app1 lb
+# It runs up to four app replicas (app1 to app4), each pinned to its own CPU core, behind an nginx load balancer (lb).
+# The project name stays reddit-lite-loadtest, so the stack shares the pgdata volume and the monitoring services of the load test.
+# Scripts start the services by name. Nothing here uses a profile for app1 to app4.
+x-app-replica: &app-replica
+  # Build from the same Dockerfile as the base app service. All replicas share one image name, so the image is built once and the other builds use the cache.
+  build: .
+  image: reddit-lite-nodescale-app:loadtest
+  # Run the CPU-burn entry point instead of the normal server start. It starts the server with the same app code.
+  # The normal start also applies migrations. The replicas skip that, because the db is already migrated by the seed and restore steps.
+  command: node /app/loadtest/cpu/server-cpu.ts
+  # Mount the CPU-burn code read-only, so the replicas cannot change it.
+  # The container path /app/loadtest/cpu has the same depth as loadtest/cpu in the repo,
+  # so the imports "../../src/..." in server-cpu.ts reach /app/src in the container, as they reach src/ in the repo.
+  volumes:
+    - ./loadtest/cpu:/app/loadtest/cpu:ro
+  environment:
+    # Use production mode, as the base app service does, so the test measures what users get.
+    NODE_ENV: production
+    # The connection string of the base app service. The names "db" and "reddit_lite" come from the db service.
+    DATABASE_URL: postgres://postgres:postgres@db:5432/reddit_lite
+    # Same heap limit as the base app service, about 75% of APP_MEM, so Node frees memory before Docker kills the container.
+    NODE_OPTIONS: --max-old-space-size=${APP_HEAP_MB:-384}
+    # Same pool size as the base app service. Each replica opens this many Postgres connections, so the total grows with the replica count.
+    DB_POOL_MAX: ${DB_POOL_MAX:-10}
+    # A fixed test key, the same as the base app service. This stack is local, so the key protects nothing.
+    SESSION_SECRET: loadtest-secret
+    # Allow cookies over plain HTTP, because the test runs without HTTPS.
+    COOKIE_SECURE: "false"
+    # Work count for the CPU-burn code. 0 turns the extra work off.
+    CPU_WORK_ITERATIONS: ${CPU_WORK_ITERATIONS:-0}
+  # Start only after Postgres answers, as the base app service does.
+  depends_on:
+    db:
+      condition: service_healthy
+  # Limit memory to the droplet size, the same as the base app service.
+  mem_limit: ${APP_MEM:-512m}
+  # No "ports" here. The replicas are reached only through lb inside the Compose network, so no host port is taken.
+
+services:
+  # Single app, the base service from docker-compose.loadtest.yml. Put it in its own profile, so "up -d" without service names does not start it.
+  # Its host port 3100 is the same as the lb port, so starting both would fail. Start app only by name, when you need the single-app setup.
+  app:
+    profiles: ["single"]
+
+  # Use the same Postgres as before, but give it the cores of the setting DB_CPUSET.
+  db:
+    # Pin the database to its own cores. The default 0-1 matches the droplet cores, but DB_CPUSET can move it to other cores.
+    cpuset: ${DB_CPUSET:-0-1}
+
+  # The first replica. It runs on its own core, so the Node event loop of this replica does not share a core with another replica.
+  app1:
+    <<: *app-replica
+    # A fixed cgroup path, so cAdvisor finds this container. The base prefix /loadtest-app matches /loadtest-app1 too.
+    cgroup_parent: /loadtest-app1
+    # Pin the replica to one CPU core. cpuset sets where the process runs, with no time quota, so there are no throttling pauses.
+    cpuset: ${APP1_CPUSET:-2}
+
+  # The second replica, on its own core.
+  app2:
+    <<: *app-replica
+    # A fixed cgroup path for cAdvisor.
+    cgroup_parent: /loadtest-app2
+    # Pin the replica to its own core.
+    cpuset: ${APP2_CPUSET:-3}
+
+  # The third replica, on its own core.
+  app3:
+    <<: *app-replica
+    # A fixed cgroup path for cAdvisor.
+    cgroup_parent: /loadtest-app3
+    # Pin the replica to its own core.
+    cpuset: ${APP3_CPUSET:-4}
+
+  # The fourth replica, on its own core.
+  app4:
+    <<: *app-replica
+    # A fixed cgroup path for cAdvisor.
+    cgroup_parent: /loadtest-app4
+    # Pin the replica to its own core.
+    cpuset: ${APP4_CPUSET:-5}
+
+  # The load balancer. It spreads requests over the running replicas in round-robin order.
+  lb:
+    # Pin the tag, so a new nginx release cannot change the results.
+    # The digest is not pinned yet. The build sandbox could not reach the registry, so add "@sha256:..." after the tag once it can.
+    image: nginx:1.29-alpine
+    # Run the balancer on its own core, so its work does not share a core with a replica.
+    cpuset: ${LB_CPUSET:-6}
+    # A fixed cgroup path, so cAdvisor can find the balancer. The cAdvisor whitelist in docker-compose.loadtest.yml does not list this path yet.
+    cgroup_parent: /loadtest-lb
+    # Mount the generated config read-only. The scripts write it from loadtest/nginx/nginx.conf.template before "up", because a missing source would make Docker create a directory in its place.
+    volumes:
+      - ./loadtest/nginx/generated/nginx.conf:/etc/nginx/nginx.conf:ro
+    # Publish port 80 of the balancer on host port 3100, the port that the single app used.
+    ports:
+      - "3100:80"
+    # Check the balancer with its own health path, which does not touch the app. Ask every 3 seconds, and allow 20 failures before the container is unhealthy.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  k6:
+    environment:
+      # Send the load through the balancer, not to one replica. The name "lb" and port 80 are the lb service inside the Compose network.
+      BASE_URL: http://lb:80
+    # Replace the base list, which waits for "app". Without !override, Compose would keep "app" in the list and start it too.
+    depends_on: !override
+      # Wait for Prometheus, as in the base file, so the metrics store is up first.
+      - prometheus
+      # Wait for the balancer, so the first request does not fail.
+      - lb

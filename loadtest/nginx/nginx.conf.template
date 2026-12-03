@@ -1,0 +1,91 @@
+# nginx load balancer for the Node scaling test (docker-compose.nodescale.yml).
+# The scripts copy this file to loadtest/nginx/generated/nginx.conf and replace the line __UPSTREAM_SERVERS__ with one server line per running replica.
+# Do not edit the generated file. It is rebuilt on every run.
+
+# One worker process. The lb container gets one CPU core (LB_CPUSET), so more workers would only compete for that core.
+worker_processes 1;
+
+# Run the master as root, which the image needs to open port 80, and the workers as the unprivileged nginx user.
+user nginx;
+
+# Store the pid file at the default place of the nginx image.
+pid /var/run/nginx.pid;
+
+# Send errors to stderr, so "docker compose logs lb" shows them. Only warn and above, to keep CPU use low.
+error_log /dev/stderr warn;
+
+events {
+    # Allow many simultaneous connections per worker. The load test opens thousands of virtual users.
+    worker_connections 8192;
+}
+
+http {
+    # Load the standard file-extension to MIME type map of the image.
+    include /etc/nginx/mime.types;
+    # Use a generic type for any file with an unknown extension.
+    default_type application/octet-stream;
+
+    # Turn off the access log. Writing one line per request costs CPU and disk during a load test.
+    access_log off;
+
+    # Let the kernel send files directly. Harmless here, because the lb proxies and serves no files.
+    sendfile on;
+
+    # Keep client connections open for 65 seconds, so k6 reuses them instead of opening new ones.
+    keepalive_timeout 65;
+
+    # Allow one client connection to carry this many requests before nginx closes it. A high value keeps the connection reused for the whole run.
+    keepalive_requests 100000;
+
+    upstream app {
+        # The app replicas. The scripts replace this line with "server appN:3000;" for each replica that runs.
+        __UPSTREAM_SERVERS__
+
+        # Round-robin is the default. Each request goes to the next replica in turn, so the load splits evenly.
+
+        # Keep up to 64 idle connections to the replicas open, so nginx does not open a new one per request.
+        keepalive 64;
+
+        # Close an idle upstream connection after 4 seconds. The app (Node) closes idle connections after 5 seconds, so nginx closes first and never reuses a connection that the app has already closed.
+        keepalive_timeout 4s;
+
+        # Reuse one upstream connection for up to 100000 requests, the same as the client side.
+        keepalive_requests 100000;
+    }
+
+    server {
+        # Listen on port 80 inside the container. The compose file maps it to host port 3100.
+        listen 80;
+
+        # Answer the health check of the container directly, without asking the app. The compose healthcheck calls this path.
+        location = /nginx-health {
+            # Do not log the health check. It runs every few seconds.
+            access_log off;
+            # Return 200 OK, which means nginx is up.
+            return 200 "ok\n";
+        }
+
+        location / {
+            # Send every request to the upstream group "app", which balances the replicas.
+            proxy_pass http://app;
+
+            # Use HTTP/1.1, which the keepalive connections to the replicas need.
+            proxy_http_version 1.1;
+
+            # Clear the Connection header, so nginx does not tell the replica to close the connection after each request.
+            proxy_set_header Connection "";
+
+            # Pass the Host header that the client sent (for example "lb:80"), not the name of the replica. The app's csrf() check compares the Origin header with this Host, so a POST from k6 passes only with this line.
+            proxy_set_header Host $http_host;
+
+            # Add the client address to the X-Forwarded-For chain, so the app can see who sent the request behind the proxy.
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+            # Tell the app which scheme the client used (http here, because the test runs without HTTPS).
+            proxy_set_header X-Forwarded-Proto $scheme;
+
+            # Give the app the direct client address in X-Real-IP.
+            proxy_set_header X-Real-IP $remote_addr;
+        }
+    }
+}

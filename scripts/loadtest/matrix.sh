@@ -12,8 +12,14 @@
 #
 # Matrix file format: one variant per line, "#" starts a comment.
 #   <name> KEY=VALUE KEY=VALUE ...
-# Allowed keys: DB_POOL_MAX SUT_CPUSET APP_MEM APP_HEAP_MB DB_MEM DB_SHARED_BUFFERS DB_EFFECTIVE_CACHE_SIZE.
+# Allowed keys: DB_POOL_MAX SUT_CPUSET APP_MEM APP_HEAP_MB DB_MEM DB_SHARED_BUFFERS DB_EFFECTIVE_CACHE_SIZE REPLICAS CPU_WORK_ITERATIONS.
 # Keys that a line leaves out come from loadtest/.env, or from the compose defaults.
+#
+# Node-scaling mode: a line with REPLICAS=1..4 runs that many app replicas (app1..appN) behind the nginx balancer (lb).
+#   SUT_CPUSET is not used on such a line. The cores come from DB_CPUSET (db), APP1_CPUSET..APP4_CPUSET (replicas),
+#   and LB_CPUSET (lb). These cores must not overlap TOOLS_CPUSET, so set TOOLS_CPUSET=7-13 in loadtest/.env.
+#   A matrix file must not mix lines with REPLICAS and lines without it.
+#   CPU_WORK_ITERATIONS sets the CPU work per request for the replicas. Without it, the value comes from loadtest/.env.
 
 # Stop on any error or unset variable.
 set -eu
@@ -79,30 +85,78 @@ expand_cpus() {
   done | tr '\n' ' '  # One line, with spaces between the CPUs.
 }
 
+# Returns 0 when a settings string has a REPLICAS=... word. Used to tell node-scaling lines from the others.
+line_has_replicas() {
+  # Each KEY=VALUE is one word, so test each word.
+  for kv in $1; do
+    # A word that starts with REPLICAS= is the key that switches the node-scaling mode on.
+    case "$kv" in REPLICAS=*) return 0 ;; esac
+  done
+  return 1  # No REPLICAS word on this line.
+}
+
+# Prints the cpusets of the node-scaling services as one comma-separated list: db, then app1..appN, then lb.
+# The defaults match docker-compose.nodescale.yml: db 0-1, replicas 2 to 5, lb 6.
+node_cpu_list() {
+  # db and lb come first. DB_CPUSET defaults to 0-1 and LB_CPUSET to 6.
+  list="$(env_value DB_CPUSET 0-1),$(env_value LB_CPUSET 6)"
+  # Add the replicas 1..REPLICAS. Replica i defaults to core i+1, so app1 gets core 2.
+  for i in 1 2 3 4; do
+    # Stop after the last replica of this variant.
+    [ "$i" -le "$REPLICAS" ] || break
+    # Append the cpuset of this replica. The variable names are APP1_CPUSET..APP4_CPUSET.
+    list="$list,$(env_value "APP${i}_CPUSET" $((i + 1)))"
+  done
+  # Print the list for the caller.
+  echo "$list"
+}
+
 # Checks one variant. Prints the problem and returns 1 when the settings are not valid.
 check_variant() {
   # The CPUs that the tools (Prometheus, k6, exporters) use. app and db must not share them. 4-13 matches the compose default.
   tools=$(expand_cpus "$(env_value TOOLS_CPUSET 4-13)")
-  # The CPUs of the variant.
-  sut=$(expand_cpus "$SUT_CPUSET")
   # The number of CPUs in the Docker VM. A cpuset past it makes "compose up" fail.
-  ncpu=$(docker info --format '{{.NCPU}}' 2>/dev/null || echo 0)
-  for c in $sut; do  # Check each CPU of the variant.
-    # A CPU in both sets would let k6 take CPU from the app, and the results would be wrong.
-    case " $tools " in *" $c "*) echo "SUT_CPUSET=$SUT_CPUSET overlaps TOOLS_CPUSET (CPU $c)"; return 1 ;; esac
-    # A CPU that does not exist.
-    if [ "$ncpu" -gt 0 ] && [ "$c" -ge "$ncpu" ]; then echo "SUT_CPUSET=$SUT_CPUSET uses CPU $c, but Docker has $ncpu CPUs"; return 1; fi
-  done
+  # When Docker is not running, docker info fails, so the value falls back to 0 and the CPU count check is skipped.
+  ncpu=$(docker info --format '{{.NCPU}}' 2>/dev/null) || ncpu=0
+  # The line sets REPLICAS, so this is node-scaling mode. The check then uses the node cpusets, not SUT_CPUSET.
+  if [ "${REPLICAS+set}" = set ]; then
+    # Only 1 to 4 replicas exist, because the overlay defines app1..app4.
+    case "$REPLICAS" in 1|2|3|4) ;; *) echo "REPLICAS=$REPLICAS must be 1 to 4"; return 1 ;; esac
+    # The cores of db, the replicas 1..REPLICAS, and lb, as one list.
+    nodes=$(node_cpu_list)
+    for c in $(expand_cpus "$nodes"); do  # Check each core of the node services.
+      # A core in both sets would let k6 take CPU from a replica, and the results would be wrong.
+      case " $tools " in *" $c "*) echo "node cpusets ($nodes) overlap TOOLS_CPUSET=$(env_value TOOLS_CPUSET 4-13) on CPU $c. In node-scaling mode set TOOLS_CPUSET=7-13 in loadtest/.env"; return 1 ;; esac
+      # A core that the Docker VM does not have.
+      if [ "$ncpu" -gt 0 ] && [ "$c" -ge "$ncpu" ]; then echo "node cpusets ($nodes) use CPU $c, but Docker has $ncpu CPUs"; return 1; fi
+    done
+  else
+    # The CPUs of the variant.
+    sut=$(expand_cpus "$SUT_CPUSET")
+    for c in $sut; do  # Check each CPU of the variant.
+      # A CPU in both sets would let k6 take CPU from the app, and the results would be wrong.
+      case " $tools " in *" $c "*) echo "SUT_CPUSET=$SUT_CPUSET overlaps TOOLS_CPUSET (CPU $c)"; return 1 ;; esac
+      # A CPU that does not exist.
+      if [ "$ncpu" -gt 0 ] && [ "$c" -ge "$ncpu" ]; then echo "SUT_CPUSET=$SUT_CPUSET uses CPU $c, but Docker has $ncpu CPUs"; return 1; fi
+    done
+  fi
   # Postgres allows 100 connections by default. The exporter and psql sessions need some of them.
   # A value that is not a positive whole number makes "[ -gt ]" fail with status 2, which would count as a pass.
   case "$DB_POOL_MAX" in ''|*[!0-9]*|0) echo "DB_POOL_MAX=$DB_POOL_MAX is not a positive whole number"; return 1 ;; esac
   if [ "$DB_POOL_MAX" -gt 90 ]; then echo "DB_POOL_MAX=$DB_POOL_MAX is over 90, too close to max_connections=100"; return 1; fi
+  # In node-scaling mode every replica opens its own pool, so the total is REPLICAS times DB_POOL_MAX.
+  if [ "${REPLICAS+set}" = set ] && [ $((REPLICAS * DB_POOL_MAX)) -gt 90 ]; then echo "REPLICAS=$REPLICAS x DB_POOL_MAX=$DB_POOL_MAX is over 90 connections, too close to max_connections=100"; return 1; fi
+  # CPU_WORK_ITERATIONS is a count, so it must be a non-negative whole number. Its default is 0.
+  cpu_iter=$(env_value CPU_WORK_ITERATIONS 0)
+  case "$cpu_iter" in *[!0-9]*) echo "CPU_WORK_ITERATIONS=$cpu_iter is not a non-negative whole number"; return 1 ;; esac
   return 0  # All checks passed.
 }
 
 # Applies the settings of one matrix line to the environment, and derives the dependent values.
 # $1 is the rest of the line after the name.
 apply_settings() {
+  # Clear REPLICAS first. The mode comes from this line only, not from a value left in the shell.
+  unset REPLICAS
   # Track which keys the line sets, so derived values do not override explicit ones.
   set_heap=""; set_sb=""; set_ecs=""
   # Word splitting on purpose: each KEY=VALUE is one word.
@@ -111,8 +165,8 @@ apply_settings() {
     key="${kv%%=*}"; val="${kv#*=}"
     # Only the keys that docker-compose.loadtest.yml reads are allowed. A typo then fails early.
     case "$key" in
-      # Plain settings: nothing else depends on the flag.
-      DB_POOL_MAX|SUT_CPUSET|APP_MEM|DB_MEM) ;;
+      # Plain settings: nothing else depends on the flag. REPLICAS and CPU_WORK_ITERATIONS are read by the node-scaling overlay.
+      DB_POOL_MAX|SUT_CPUSET|APP_MEM|DB_MEM|REPLICAS|CPU_WORK_ITERATIONS) ;;
       # An explicit heap turns off the 75% rule.
       APP_HEAP_MB) set_heap=1 ;;
       # An explicit shared_buffers turns off the 25% rule.
@@ -123,6 +177,7 @@ apply_settings() {
       *) say "Unknown key $key in line '$1'"; return 1 ;;
     esac
     # Export, so docker compose uses it. Shell values win over loadtest/.env.
+    # REPLICAS is exported too, so compose() adds the node-scaling overlay for this variant.
     export "$key=$val"
   done
   # Fill the keys that the line did not set from loadtest/.env or the compose defaults.
@@ -143,26 +198,70 @@ apply_settings() {
   fi
 }
 
-# Recreates app and db with the current environment and waits until both answer.
-# A restart is not enough: Docker sets the cpuset and memory limit, and Postgres reads its -c flags, at create time.
-recreate() {
-  # --no-deps leaves Prometheus and the exporters running, so their data has no gap.
-  # --wait returns when db is healthy and app is running.
-  compose up -d --force-recreate --no-deps --wait --wait-timeout 180 db app >> "$LOG" 2>&1 || return 1
-  # The app has no health check. Ask it for the home page until it answers, for up to 60 seconds.
-  i=0
-  until compose exec -T app node -e "fetch('http://localhost:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" > /dev/null 2>&1; do  # Port 3000 is the app port in the container.
+# Waits until a URL answers with a success status, for up to 60 seconds.
+# $1 is the service that runs the check, $2 is the URL. The check uses node, which every app image has.
+wait_answer() {
+  # Count the tries. Each try takes one second.
+  tries=0
+  until compose exec -T "$1" node -e "fetch('$2').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" > /dev/null 2>&1; do
     # Give up after 60 tries of one second.
-    i=$((i + 1)); [ "$i" -ge 60 ] && return 1
+    tries=$((tries + 1)); [ "$tries" -ge 60 ] && return 1
     sleep 1  # Wait one second between tries.
   done
 }
 
-# Puts app and db back to the loadtest/.env values. It runs at the end, also after Ctrl+C or an error.
+# Recreates the containers with the current environment and waits until they answer.
+# A restart is not enough: Docker sets the cpuset and memory limit, and Postgres reads its -c flags, at create time.
+recreate() {
+  # Node-scaling mode: the variant sets REPLICAS.
+  if [ -n "${REPLICAS:-}" ]; then
+    # Write the balancer config that lists the replicas 1..REPLICAS. The lb container reads it when it is created.
+    sh scripts/loadtest/gen-nginx.sh "$REPLICAS" >> "$LOG" 2>&1 || return 1
+    # Build the service list: db, then app1..appN. The balancer starts in a second step. The arguments replace "$@" for the compose call.
+    set -- db
+    i=1
+    while [ "$i" -le "$REPLICAS" ]; do set -- "$@" "app$i"; i=$((i + 1)); done  # Add replica i.
+    # Stop the old single app before lb starts. It holds host port 3100, and lb needs the same port, so lb fails to start while app runs.
+    compose stop app >> "$LOG" 2>&1 || say "  Could not stop the old app. See $LOG"
+    # --no-deps starts only the named services. lb depends on app1..app4 in the overlay, and that would start the spare replicas.
+    compose up -d --force-recreate --no-deps --wait --wait-timeout 180 "$@" >> "$LOG" 2>&1 || return 1
+    # Start the balancer only now. nginx resolves the replica names at start, and Docker DNS knows a name only while its container runs.
+    # If lb started together with the replicas, nginx would stop with "host not found in upstream".
+    compose up -d --force-recreate --no-deps --wait --wait-timeout 60 lb >> "$LOG" 2>&1 || return 1
+    # Stop the replicas above N and the old single app, so they do not use memory or host ports.
+    i=$((REPLICAS + 1))
+    set -- app  # The old single app is always stopped in this mode.
+    while [ "$i" -le 4 ]; do set -- "$@" "app$i"; i=$((i + 1)); done  # Add each spare replica.
+    # A failed stop only leaves extra containers running, so it is logged and the variant goes on.
+    compose stop "$@" >> "$LOG" 2>&1 || say "  Could not stop the spare replicas or the old app. See $LOG"
+    # Wait until the balancer answers. app1 runs the check, because it has node and can reach lb on the compose network.
+    wait_answer app1 "http://lb:80/" || return 1
+    # Check that each replica answers on its own port 3000, so a replica that did not start is found before k6 runs.
+    i=1
+    while [ "$i" -le "$REPLICAS" ]; do
+      wait_answer "app$i" "http://localhost:3000/" || return 1  # Port 3000 is the app port in each container.
+      i=$((i + 1))  # Next replica.
+    done
+    return 0  # All replicas and the balancer answer.
+  fi
+  # --no-deps leaves Prometheus and the exporters running, so their data has no gap.
+  # --wait returns when db is healthy and app is running.
+  compose up -d --force-recreate --no-deps --wait --wait-timeout 180 db app >> "$LOG" 2>&1 || return 1
+  # The app has no health check. Ask it for the home page until it answers, for up to 60 seconds.
+  wait_answer app "http://localhost:3000/" || return 1  # Port 3000 is the app port in the container.
+}
+
+# Puts the containers back to the loadtest/.env values. It runs at the end, also after Ctrl+C or an error.
 restore_default() {
   say "Recreating app and db with the loadtest/.env values"  # Log the step, so the end of the log shows it.
+  # In node-scaling mode, stop the replicas and the balancer first. The overlay must be on for compose to know their names,
+  # so REPLICAS is set for this one command only.
+  if [ -n "$NODE_MODE" ]; then
+    ( REPLICAS=4; compose stop app1 app2 app3 app4 lb ) >> "$LOG" 2>&1 || say "Could not stop the replicas or the balancer. Run: scripts/loadtest/compose.sh stop app1 app2 app3 app4 lb"
+  fi
   # A subshell with the variant variables removed, so compose reads loadtest/.env again.
-  ( unset DB_POOL_MAX SUT_CPUSET APP_MEM APP_HEAP_MB DB_MEM DB_SHARED_BUFFERS DB_EFFECTIVE_CACHE_SIZE; recreate ) || say "Could not recreate app and db. Run: scripts/loadtest/compose.sh up -d --force-recreate db app"
+  # Unsetting REPLICAS drops the node-scaling overlay, so db and app come back in default mode.
+  ( unset DB_POOL_MAX SUT_CPUSET APP_MEM APP_HEAP_MB DB_MEM DB_SHARED_BUFFERS DB_EFFECTIVE_CACHE_SIZE REPLICAS CPU_WORK_ITERATIONS; recreate ) || say "Could not recreate app and db. Run: scripts/loadtest/compose.sh up -d --force-recreate db app"
 }
 
 # Read the variants: drop comments and empty lines. Keep the name and the settings.
@@ -171,6 +270,27 @@ VARIANTS=$(sed -e 's/#.*//' -e 's/[[:space:]]*$//' "$MATRIX" | grep -v '^[[:spac
 [ -n "$VARIANTS" ] || { echo "No variants in $MATRIX" >&2; exit 1; }
 
 say "Batch $BATCH: script $SCRIPT, k6 flags: $*, repeat $REPEAT, log $LOG"  # The header of the batch log.
+
+# Count the lines with and without REPLICAS. The loop reads a here-document, so the counts stay in this shell.
+N_ALL=0; N_NODE=0
+while read -r name settings; do  # The first word is the name, the rest the configuration.
+  N_ALL=$((N_ALL + 1))  # Count every variant.
+  if line_has_replicas "$settings"; then N_NODE=$((N_NODE + 1)); fi  # Count the node-scaling variants.
+done <<EOF_COUNT
+$VARIANTS
+EOF_COUNT
+# A file must be all node-scaling or all default. The mode is set for the whole batch, so a mix would test the wrong stack.
+if [ "$N_NODE" -gt 0 ] && [ "$N_NODE" -ne "$N_ALL" ]; then
+  say "Mixed file: $N_NODE of $N_ALL lines have REPLICAS. Put the node-scaling variants in their own matrix file."
+  exit 1  # Stop before anything is started.
+fi
+# NODE_MODE is empty for a default file. restore_default reads it to know whether the balancer and replicas must be stopped.
+NODE_MODE=""
+if [ "$N_NODE" -gt 0 ]; then
+  NODE_MODE=1  # The file is in node-scaling mode.
+  say "Node-scaling mode: every line sets REPLICAS. If a check reports an overlap, set TOOLS_CPUSET=7-13 in loadtest/.env."
+fi
+
 # Check every line first, so a typo in the last line does not stop the batch after an hour.
 # The loop reads from a pipe, so it runs in a subshell. A flag file carries a failure out of it.
 rm -f "$LOG.invalid"
@@ -181,8 +301,18 @@ echo "$VARIANTS" | while read -r name settings; do  # The first word is the name
     apply_settings "$settings" || { touch "$LOG.invalid"; exit 0; }
     # check_variant prints the problem and returns 1 when a value is not valid.
     if msg=$(check_variant); then
+      # The node-scaling fields appear only on node-scaling lines, so other files print the same lines as before.
+      extra=""
+      if [ "${REPLICAS+set}" = set ]; then extra="REPLICAS=$REPLICAS "; fi  # The replica count of this variant.
+      cpu_log=$(env_value CPU_WORK_ITERATIONS "")  # The CPU work per request, from the shell or loadtest/.env.
+      if [ -n "$cpu_log" ]; then extra="${extra}CPU_WORK_ITERATIONS=$cpu_log "; fi  # Show it only when it is set.
+      # SUT_CPUSET is not used in node-scaling mode, so it is left out of the line there.
+      sut_part="SUT_CPUSET=$SUT_CPUSET "
+      if [ "${REPLICAS+set}" = set ]; then sut_part=""; fi
       # Show the full settings, including the derived heap and Postgres sizes.
-      say "  $name: DB_POOL_MAX=$DB_POOL_MAX SUT_CPUSET=$SUT_CPUSET APP_MEM=$APP_MEM APP_HEAP_MB=$APP_HEAP_MB DB_MEM=$DB_MEM DB_SHARED_BUFFERS=$DB_SHARED_BUFFERS DB_EFFECTIVE_CACHE_SIZE=$DB_EFFECTIVE_CACHE_SIZE"
+      say "  $name: ${extra}DB_POOL_MAX=$DB_POOL_MAX ${sut_part}APP_MEM=$APP_MEM APP_HEAP_MB=$APP_HEAP_MB DB_MEM=$DB_MEM DB_SHARED_BUFFERS=$DB_SHARED_BUFFERS DB_EFFECTIVE_CACHE_SIZE=$DB_EFFECTIVE_CACHE_SIZE"
+      # In node-scaling mode, also show which cores the db, replicas and balancer get.
+      if [ "${REPLICAS+set}" = set ]; then say "    cores (db, replicas 1..$REPLICAS, lb): $(node_cpu_list)"; fi
     else
       # Show why the line is not valid, and mark the batch as invalid.
       say "  $name: INVALID: $msg"
@@ -195,7 +325,7 @@ if [ -f "$LOG.invalid" ]; then rm -f "$LOG.invalid"; say "Fix the matrix file an
 # A dry run ends here.
 [ -n "$DRY_RUN" ] && { say "Dry run: nothing started."; exit 0; }
 
-# From here on, put app and db back to the .env values when the script ends for any reason.
+# From here on, put the containers back to the .env values when the script ends for any reason.
 trap restore_default EXIT
 # Ctrl+C runs the EXIT trap too.
 trap 'exit 130' INT TERM

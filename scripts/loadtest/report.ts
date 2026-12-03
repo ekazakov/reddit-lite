@@ -75,6 +75,19 @@ function parseArgs(argv: string[]) {
   return { ids: [...new Set(ids)], baseline, out, batch };
 }
 
+// The node scaling settings of one run from its meta.json, as short text such as "4 replicas, cpu work 2000".
+// Returns an empty string when the run recorded neither, so the output stays the same for older runs.
+function settingsText(meta: any): string {
+  // Collect the parts that are present. A null value means the run did not record it.
+  const parts: string[] = [];
+  // The number of app replicas, when the run used node scaling.
+  if (meta?.replicas != null) parts.push(`${meta.replicas} replicas`);
+  // The CPU work per request, when the run set CPU_WORK_ITERATIONS.
+  if (meta?.cpuWorkIterations != null) parts.push(`cpu work ${meta.cpuWorkIterations}`);
+  // Join the parts with a comma, or return an empty string when there are none.
+  return parts.join(', ');
+}
+
 // Loads everything the page needs for one run.
 async function loadRun(id: string) {
   const dir = join(RESULTS, id);
@@ -120,8 +133,14 @@ async function main() {
   }
   // The data for the page. The baseline defaults to the first run.
   const data = { generated_utc: new Date().toISOString(), batch, baseline: baseline && ids.includes(baseline) ? baseline : ids[0], runs };
+  // Node scaling settings of each run, as short text. Runs without them (older or single-app runs) give an empty string.
+  const settings = [...new Set(runs.map((r) => settingsText(r.meta)).filter(Boolean))];
+  // The base title, as before this change.
+  const baseTitle = runs.length === 1 ? `Load test ${ids[0]}` : batch ? `Load test batch ${batch}` : `Load test compare (${runs.length} runs)`;
+  // Add the settings in brackets, so a node scaling run shows its replica count and CPU work in the page header.
+  // With no settings the title is unchanged.
+  const title = settings.length ? `${baseTitle} [${settings.join('; ')}]` : baseTitle;
   // Fill the template. Each placeholder is a comment, so the template is still valid HTML.
-  const title = runs.length === 1 ? `Load test ${ids[0]}` : batch ? `Load test batch ${batch}` : `Load test compare (${runs.length} runs)`;
   const html = readFileSync(join(REPORT_SRC, 'template.html'), 'utf8')
     .replace('<!--TITLE-->', title)
     .replace('/*UPLOT_CSS*/', readFileSync(join(UPLOT, 'uPlot.min.css'), 'utf8'))

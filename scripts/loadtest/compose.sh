@@ -19,8 +19,19 @@ PROJECT="${LOADTEST_PROJECT:-reddit-lite-loadtest}"
 
 # Run docker compose with the base file and the load test overlay, and pass extra arguments through.
 # -p selects the load test project, so the default development project stays untouched.
+# The node-scaling overlay is chosen here, at call time, and not when this file is sourced.
+# matrix.sh sets and unsets REPLICAS per variant, so a value read at source time would be stale.
 compose() {
-  docker compose -p "$PROJECT" $ENV_FILE -f docker-compose.yml -f docker-compose.loadtest.yml "$@"
+  # Check REPLICAS on every call. ${REPLICAS:-} keeps "set -u" from stopping when it is unset.
+  if [ -n "${REPLICAS:-}" ]; then
+    # Node-scaling mode: the third file adds app1..app4, lb, and the cpusets of the replicas.
+    # shellcheck disable=SC2086
+    docker compose -p "$PROJECT" $ENV_FILE -f docker-compose.yml -f docker-compose.loadtest.yml -f docker-compose.nodescale.yml "$@"
+  else
+    # Default mode: the same command as before, without the node-scaling overlay.
+    # shellcheck disable=SC2086
+    docker compose -p "$PROJECT" $ENV_FILE -f docker-compose.yml -f docker-compose.loadtest.yml "$@"
+  fi
 }
 
 # Run psql in the db container. -T turns off the TTY, so redirected input works.

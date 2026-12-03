@@ -201,6 +201,90 @@ sh scripts/loadtest/compose.sh logs db
 | `dropped iterations / s` above 0 | k6 has too few VUs for the rate. Increase `MAX_VUS` before you read the latency numbers. |
 | Many 403 responses | A POST has no correct `Origin` header. This is a test error, not a load result. |
 
+## Node scaling test
+
+This test shows how the system scales when the Node app is the bottleneck. It runs the app with 1 to 4 replicas. A replica is one more copy of the app container. A load balancer spreads the requests across the replicas.
+
+The app needs CPU work for each request. Without it, Node never runs out of CPU first. Each request runs a PBKDF2 hash (a standard password hash that uses CPU on purpose). The hash runs in `loadtest/cpu/server-cpu.ts`, a separate server file that wraps the unchanged app. The size of the hash comes from `CPU_WORK_ITERATIONS`. The default is `0`, which turns the work off.
+
+A sleep or a delay does not use CPU. The event loop would then serve other requests, and Node would not become the bottleneck. The decision is recorded in [ADR 0001](../docs/adr/0001-cpu-bound-node-load-simulation.md).
+
+### Layout
+
+| Container | CPU cores | Role |
+|---|---|---|
+| `db` | 0 and 1 | Postgres |
+| `app1` to `app4` | 2, 3, 4, and 5, one core each | App replicas. The matrix starts and stops them. |
+| `lb` | 6 | nginx load balancer with round robin (each request goes to the next replica in turn) and keepalive 64 to the app |
+| Tools | 7 to 13 | Prometheus, Grafana, the exporters, and k6 |
+
+Each replica keeps `DB_POOL_MAX=10` database connections. The total grows with the replica count, up to 40 of the 100 connections that Postgres allows. This layout needs a Docker VM with 14 CPUs.
+
+Each core serves about 50 requests per second, because one request takes about 20 ms of CPU. So four replicas will reach about 200 requests per second. This is an estimate. The results show the real value.
+
+### Steps
+
+1. Set the Docker Desktop VM to at least 14 CPUs and 6 GB of memory.
+
+2. Add this line to `loadtest/.env`:
+
+   ```dotenv
+   TOOLS_CPUSET=7-13
+   ```
+
+3. Start the stack and load the data:
+
+   ```bash
+   pnpm loadtest:up
+   ```
+
+   ```bash
+   pnpm loadtest:seed default
+   ```
+
+4. Run the calibration:
+
+   ```bash
+   pnpm loadtest:calibrate
+   ```
+
+   Add the `CPU_WORK_ITERATIONS` value that the calibration gives to `loadtest/.env`.
+
+5. Check that the matrix is valid:
+
+   ```bash
+   DRY_RUN=1 pnpm loadtest:matrix loadtest/matrix/node-scaling.txt
+   ```
+
+6. Run trial runs with 1 and 2 replicas. First, make a copy of the matrix with only those two lines:
+
+   ```bash
+   grep -E '^nodes[12] ' loadtest/matrix/node-scaling.txt > loadtest/matrix/node-scaling-trial.txt
+   ```
+
+   ```bash
+   REPEAT=1 sh scripts/loadtest/matrix.sh loadtest/matrix/node-scaling-trial.txt stairs -e STEPS=20,40,60,80,100,140,180,220 -e HOLD=1m
+   ```
+
+   At the saturation step with 1 replica, these must hold:
+
+   - `app1` CPU is near 100% of its core.
+   - `db` CPU is below 30% of its two cores.
+   - p95 latency rises as requests queue.
+   - Requests per second level off near 50.
+
+   If `db` CPU is above 30%, raise `CPU_WORK_ITERATIONS` and calibrate again.
+
+7. Run the full matrix. It takes about 20 minutes per variant, so about 80 minutes for four variants:
+
+   ```bash
+   REPEAT=1 sh scripts/loadtest/matrix.sh loadtest/matrix/node-scaling.txt stairs -e STEPS=20,40,60,80,100,140,180,220 -e HOLD=2m
+   ```
+
+8. Read the results. Open Grafana at http://localhost:3001, then open the "Load test" folder. Check the panels "CPU per app replica" and "CPU db and lb". The compare report is in `loadtest/results/reports/`.
+
+The matrix sets `REPLICAS` for each variant. It starts or stops `app1` to `app4` and `lb` itself. The `pnpm loadtest:up` command starts the base stack, which holds the db, Prometheus, Grafana, and the exporters.
+
 ## Stop the stack
 
 ```bash

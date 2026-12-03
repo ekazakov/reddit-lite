@@ -195,6 +195,150 @@
           "legendFormat": "{{service}}"
         }
       ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "CPU per app replica (1.0 = one CPU)",
+      "description": "Node scaling mode: each app replica (app1 to app4) is pinned to one CPU, so a replica that reaches the 1.0 reference series is out of CPU.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "expr": "label_replace(rate(container_cpu_usage_seconds_total{id=~\"/loadtest-app[1-4]\"}[30s]), \"service\", \"$1\", \"id\", \"/loadtest-(app[1-4])\")",
+          "legendFormat": "{{service}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "expr": "vector(1)",
+          "legendFormat": "1.0 = one full core"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "CPU db and lb (1.0 = one CPU)",
+      "description": "CPU use of the Postgres db and the nginx load balancer (lb). Both containers are separate from the app replicas, so this shows whether the db or the balancer is the limit.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "expr": "label_replace(rate(container_cpu_usage_seconds_total{id=~\"/loadtest-(db|lb)\"}[30s]), \"service\", \"$1\", \"id\", \"/loadtest-(db|lb)\")",
+          "legendFormat": "{{service}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Postgres connections by state",
+      "description": "Connections to reddit_lite from pg_stat_activity, summed by state. Many active connections at the pool size (DB_POOL_MAX per replica) mean requests wait for the pool. Includes the exporter and any other client.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "expr": "sum by (state) (pg_stat_activity_count{datname=\"reddit_lite\"})",
+          "legendFormat": "{{state}}"
+        }
+      ]
     }
   ]
 }

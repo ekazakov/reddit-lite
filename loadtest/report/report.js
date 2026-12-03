@@ -356,6 +356,9 @@
   // Configuration table: the app and db settings of each run. Cells that differ between runs are highlighted.
   function configTable() {
     const cols = [
+      // Node scaling mode: how many app replicas ran, and how much CPU work each request did. Both are empty for older runs.
+      ['replicas', (r) => get(r, 'meta.replicas')],
+      ['CPU_WORK_ITERATIONS', (r) => get(r, 'meta.cpuWorkIterations')],
       ['DB_POOL_MAX', (r) => get(r, 'meta.sut.app.db_pool_max')],
       ['cpuset', (r) => limits(r).cpuset],
       ['cores', (r) => limits(r).cores],

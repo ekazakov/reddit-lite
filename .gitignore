@@ -5,6 +5,8 @@ node_modules
 # Load tests
 loadtest/data/
 loadtest/results/
+# The nginx config that gen-nginx.sh writes for each replica count. It is made by the script, so it is not committed.
+loadtest/nginx/generated/
 
 # Ansible
 infra/inventory.ini

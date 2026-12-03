@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 // join and resolve build paths from this file location.
 import { join, resolve } from 'node:path';
 // The real container configuration.
-import { sutConfig } from './sut-config.ts';
+import { envNumber, sutConfig } from './sut-config.ts';
 
 // The repository root is two folders above this file.
 const ROOT = resolve(import.meta.dirname, '..', '..');
@@ -59,7 +59,11 @@ if (mode === 'start') {
     // The commit, and whether there were uncommitted changes. A dirty run is harder to repeat.
     git: { commit: git(['rev-parse', 'HEAD']), dirty: (git(['status', '--porcelain']) ?? '') !== '' },
     started_utc: new Date().toISOString(),
-    // The configuration that Docker and Postgres applied.
+    // Node scaling mode: how many app replicas ran. Null for a single-app run, so older reports still read the same.
+    replicas: envNumber('REPLICAS'),
+    // The CPU work per request that the run used, from CPU_WORK_ITERATIONS. Null when the run did not set it.
+    cpuWorkIterations: envNumber('CPU_WORK_ITERATIONS'),
+    // The configuration that Docker and Postgres applied, including the replica and lb cpusets.
     sut: sutConfig(),
   };
   // k6.sh makes the folder, but make it here too, so the script also works alone.
