@@ -8,10 +8,10 @@
 #nodes1  REPLICAS=1 DB_POOL_MAX=10
 
 # Two replicas on cores 2 and 3. Shows how much capacity the second core adds.
-nodes2  REPLICAS=2 DB_POOL_MAX=10
+#nodes2  REPLICAS=2 DB_POOL_MAX=10
 
 # Three replicas on cores 2 to 4. Shows whether the gain stays linear.
 #nodes3  REPLICAS=3 DB_POOL_MAX=10
 
 # Four replicas on cores 2 to 5. The largest setup on this layout.
-#nodes4  REPLICAS=4 DB_POOL_MAX=10
+nodes4  REPLICAS=4 DB_POOL_MAX=10
